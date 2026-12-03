@@ -57,7 +57,11 @@ jobs:
 
       - name: The releases this change adds or edits match their packages
         if: github.event_name == 'pull_request'
-        run: python3 tools/catalog.py verify --changed "origin/${{ github.base_ref }}"
+        # EigenMol's validator (eigenmol-plugin-check) is not available to this
+        # public runner, so the configuration admission is reported as not run
+        # here and a maintainer runs `verify` with the validator before merging
+        # (docs/MAINTAINING.md). With EIGENMOL_PLUGIN_CHECK set it is enforced.
+        run: python3 tools/catalog.py verify --allow-unchecked-configuration --changed "origin/${{ github.base_ref }}"
 
       - name: Verify the plugins named by hand
         if: github.event_name == 'workflow_dispatch' && inputs.ids != ''
@@ -65,7 +69,7 @@ jobs:
           IDS: ${{ inputs.ids }}
         run: |
           set -f
-          python3 tools/catalog.py verify $IDS
+          python3 tools/catalog.py verify --allow-unchecked-configuration $IDS
 
   # A report, not a gate: a host that is slow or down for an hour must not
   # turn the catalog red, and a pull request never waits for it.

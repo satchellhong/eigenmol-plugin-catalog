@@ -14,8 +14,17 @@
    costs what it changes however many plugins are listed. The ZIP is read in
    memory and never extracted or run. The token is read-only, and a fork's
    pull request receives no secrets.
+   The **configuration admission** (EigenMol Plugin Specification 1.4) is
+   part of `verify`: EigenMol's own validator (`eigenmol-plugin-check
+   --manifest-only --json`, found as `EIGENMOL_PLUGIN_CHECK` or on the PATH)
+   judges the manifest read from the package — usable, and **1.4 compliant
+   when any action declares engine settings**. The public runner has no
+   validator, so the workflow passes `--allow-unchecked-configuration` and
+   prints `configuration NOT checked`.
 3. A maintainer reviews the pull request. **Passing the checks does not merge
-   anything.**
+   anything.** Before merging a release, the maintainer runs
+   `EIGENMOL_PLUGIN_CHECK=<eigenmol-plugin-check> python3 tools/catalog.py verify <id>`
+   with EigenMol's validator and pastes its result in the pull request.
 4. The maintainer merges. `main` is what EigenMol reads, so the listing is
    live once GitHub's raw file host refreshes (a few minutes).
 
@@ -43,6 +52,11 @@ The automatic checks cannot judge these:
   (`org.aigenmol.*`, another organisation's domain) is not accepted from a
   third party.
 - **Is the category right**, and is the entry free of tracking links?
+- **Are the settings understandable?** The validator says whether the
+  declaration is complete; the reviewer reads whether it is *true*: the
+  ranges and choices are the ones the engine or adapter really accepts, the
+  suggested values are suggestions (not a hidden restriction), presets cite a
+  real source, and `engine_accepts` matches the engine's own documentation.
 
 Ask for changes in the pull request. Decline a listing that cannot be fixed.
 

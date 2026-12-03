@@ -17,6 +17,17 @@ sys.path.insert(0, str(HERE.parent / "tools"))
 
 import catalog  # noqa: E402
 
+FAKE_VALIDATOR = str(HERE / "fixtures" / "fake_validator.py")
+
+
+def setUpModule():  # noqa: N802 - unittest API
+    # Every verification runs the configuration admission. The stand-in
+    # answers as EigenMol's validator would for each test manifest
+    # (`x_test_answer`; a manifest without it is a valid legacy one).
+    import os
+
+    os.environ["EIGENMOL_PLUGIN_CHECK"] = FAKE_VALIDATOR
+
 
 def fixture(name: str) -> dict:
     return json.loads((HERE / "fixtures" / name).read_text(encoding="utf-8"))
@@ -514,3 +525,70 @@ class ChangedFiles(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def manifest_package(manifest: dict, prefix: str = "x-1.0.0") -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr(f"{prefix}/plugin.json", json.dumps(manifest))
+    return buffer.getvalue()
+
+
+class ConfigurationAdmission(unittest.TestCase):
+    """Specification 1.4: a listed plugin's settings must be understandable."""
+
+    def release_for(self, manifest: dict):
+        entry = fixture("org.example.fixture.json")
+        release = dict(entry["releases"][0])
+        manifest = {"id": entry["id"], "version": release["version"],
+                    "spec_version": release.get("plugin_spec", "1.4"), **manifest}
+        body = manifest_package(manifest)
+        release["sha256"] = hashlib.sha256(body).hexdigest()
+        release.pop("size", None)
+        return entry, release, body
+
+    def verify(self, manifest: dict, validator=FAKE_VALIDATOR) -> list[str]:
+        entry, release, body = self.release_for(manifest)
+        return catalog.verify_release(entry, release, fetch=lambda _: body, validator=validator)
+
+    settings = {"actions": [{"id": "dock", "parameters": [{"key": "n", "label": "N", "kind": "integer"}]}]}
+
+    def test_compliant_settings_are_admitted(self):
+        self.assertEqual(self.verify({**self.settings, "x_test_answer": "compliant"}), [])
+
+    def test_settings_that_are_not_fully_described_are_refused_with_the_gaps(self):
+        for answer in ("incomplete", "legacy"):
+            problems = self.verify({**self.settings, "x_test_answer": answer})
+            self.assertEqual(len(problems), 1, problems)
+            self.assertIn(f"a {answer} declaration", problems[0])
+            self.assertIn("specification 1.4 compliant", problems[0])
+        problems = self.verify({**self.settings, "x_test_answer": "incomplete"})
+        self.assertIn("parameters[0].meaning", problems[0])
+
+    def test_a_legacy_plugin_without_settings_is_admitted(self):
+        self.assertEqual(self.verify({"actions": [{"id": "count"}], "x_test_answer": "legacy"}), [])
+
+    def test_a_manifest_eigenmol_refuses_is_refused_naming_the_field(self):
+        problems = self.verify({**self.settings, "x_test_answer": "invalid"})
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("not usable in EigenMol", problems[0])
+        self.assertIn("parameters[0].kind", problems[0])
+
+    def test_without_the_validator_the_check_fails_closed_unless_allowed(self):
+        import os
+
+        saved = os.environ.pop("EIGENMOL_PLUGIN_CHECK")
+        try:
+            problems = self.verify(self.settings, validator="")
+            self.assertTrue(any("could not be checked" in p for p in problems), problems)
+            catalog.ALLOW_UNCHECKED_CONFIGURATION = True
+            self.assertEqual(self.verify(self.settings, validator=""), [])
+        finally:
+            catalog.ALLOW_UNCHECKED_CONFIGURATION = False
+            os.environ["EIGENMOL_PLUGIN_CHECK"] = saved
+
+    def test_checksum_identity_and_version_rules_still_apply(self):
+        entry, release, body = self.release_for({**self.settings, "x_test_answer": "compliant"})
+        release["sha256"] = "0" * 64
+        problems = "\n".join(catalog.verify_release(entry, release, fetch=lambda _: body))
+        self.assertIn("SHA-256", problems)

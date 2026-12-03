@@ -14,6 +14,13 @@ libraries suit the engine; nothing requires you to copy an existing plugin.
 Before listing it, the plugin should:
 
 - pass the compatibility test (**Test a plugin folder…** in that dialog);
+- if any action declares engine settings (`parameters`), have a
+  **specification 1.4 compliant** settings declaration: every setting states
+  its kind, semantic type and meaning, the source of its default (or what
+  happens when it is left empty), every choice is explained and every preset
+  names its source (EigenMol Plugin Specification §4a). `eigenmol-plugin-check
+  <folder> --manifest-only` says whether it is. A plugin that only runs is not
+  enough: a user has to be able to understand every value it asks for;
 - declare `platforms` in `plugin.json` honestly, if it runs only on some;
 - declare its `setup` (and its `network` and download size) if it installs
   dependencies, so the user is told before it runs;
@@ -71,7 +78,7 @@ Fork this repository (or create a branch if you are a maintainer) and add
       "sha256": "…64 lowercase hex characters…",
       "size": 12345,
       "platforms": ["macos-arm64", "linux-x86_64"],
-      "plugin_spec": "1.2",
+      "plugin_spec": "1.4",
       "published": "2026-11-11"
     }
   ]
@@ -114,12 +121,19 @@ is a reason to remove a listing.
 
 ```sh
 python3 tools/catalog.py validate
-python3 tools/catalog.py verify io.github.yourname.my-plugin
+EIGENMOL_PLUGIN_CHECK=/path/to/eigenmol-plugin-check \
+  python3 tools/catalog.py verify io.github.yourname.my-plugin
 python3 tools/catalog.py build
 ```
 
 `verify` downloads your package, compares its SHA-256 and reads `plugin.json`
-from the ZIP without extracting or running anything. `build` rewrites
+from the ZIP without extracting or running anything, then has **EigenMol's own
+validator** (`eigenmol-plugin-check --manifest-only`, which runs no plugin
+program) judge the manifest: it must be usable, and a plugin that declares
+engine settings must be 1.4 compliant. Without the validator `verify` fails
+and says so; `--allow-unchecked-configuration` reports the check as not run
+instead (the public CI does this, because the validator is not available to
+it, and a maintainer runs it before merging). `build` rewrites
 `index.json`; commit it with your entry.
 
 ## 5. Open the pull request

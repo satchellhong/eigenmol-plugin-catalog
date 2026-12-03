@@ -38,8 +38,11 @@ import hashlib
 import subprocess
 import io
 import json
+import os
 import re
+import shutil
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -358,7 +361,7 @@ def manifest_in(archive: bytes) -> dict:
         return json.loads(package.read(top[0]).decode("utf-8"))
 
 
-def verify_release(entry: dict, release: dict, fetch=download) -> list[str]:
+def verify_release(entry: dict, release: dict, fetch=download, validator=None) -> list[str]:
     """Download one release and compare it with the entry. Runs nothing."""
     label = f"{entry['id']} {release['version']}"
     try:
@@ -392,7 +395,88 @@ def verify_release(entry: dict, release: dict, fetch=download) -> list[str]:
         problems.append(
             f"{label}: the entry lists plugin_spec {release['plugin_spec']}, the manifest declares {spec}"
         )
+    problems.extend(configuration_problems(label, manifest, validator=validator))
     return problems
+
+
+# ---------------------------------------------------------------------------
+# Configuration admission (EigenMol Plugin Specification 1.4)
+# ---------------------------------------------------------------------------
+
+# Set by `verify --allow-unchecked-configuration`: the configuration check is
+# reported as not run instead of failing when EigenMol's validator is absent.
+ALLOW_UNCHECKED_CONFIGURATION = False
+
+
+def find_validator() -> str | None:
+    """EigenMol's own declaration check (`eigenmol-plugin-check`), when present."""
+    configured = os.environ.get("EIGENMOL_PLUGIN_CHECK", "").strip()
+    if configured:
+        return configured if os.path.isfile(configured) else None
+    return shutil.which("eigenmol-plugin-check")
+
+
+def declares_settings(manifest: dict) -> bool:
+    """Whether any action declares engine settings (`parameters`)."""
+    return any(
+        isinstance(action, dict) and action.get("parameters")
+        for action in manifest.get("actions") or []
+    )
+
+
+def configuration_problems(label: str, manifest: dict, validator=None) -> list[str]:
+    """Admits a release's configuration declaration, with EigenMol's own validator.
+
+    The catalog does not re-implement the validator: it runs
+    `eigenmol-plugin-check --manifest-only --json` on the manifest it read from
+    the package, so a listing is judged by exactly the rules EigenMol applies
+    when it discovers the plugin. Admission requires a **valid** manifest, and,
+    when any action declares engine settings, a **1.4 compliant** declaration
+    (every setting described: kind, semantic type, meaning, default source or
+    automatic behaviour, every choice explained, every preset sourced). A
+    release with no engine settings may be a legacy (spec ≤ 1.3) manifest.
+    Successful execution is not enough: a user has to be able to understand
+    every value the plugin asks for.
+    """
+    validator = validator if validator is not None else find_validator()
+    if not validator:
+        if ALLOW_UNCHECKED_CONFIGURATION:
+            print(f"notice: {label}: configuration NOT checked (EigenMol's validator is not available)")
+            return []
+        return [
+            f"{label}: the configuration declaration could not be checked: EigenMol's validator "
+            "(eigenmol-plugin-check) was not found; set EIGENMOL_PLUGIN_CHECK, or pass "
+            "--allow-unchecked-configuration and check it before merging"
+        ]
+    with tempfile.TemporaryDirectory(prefix="catalog-manifest-") as folder:
+        path = Path(folder) / "plugin.json"
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        try:
+            finished = subprocess.run(
+                [validator, str(path), "--manifest-only", "--json"],
+                capture_output=True, text=True, timeout=120, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            return [f"{label}: EigenMol's validator could not run ({error})"]
+    try:
+        report = json.loads(finished.stdout)
+    except ValueError:
+        return [f"{label}: EigenMol's validator did not answer in JSON: {finished.stderr.strip()[-300:]}"]
+    if not report.get("valid"):
+        fatal = [p for p in report.get("problems", []) if p.get("fatal")]
+        listed = "; ".join(f"{p.get('field')}: {p.get('message')}" for p in fatal[:5])
+        return [f"{label}: the manifest is not usable in EigenMol ({listed})"]
+    configuration = report.get("configuration") or {}
+    level = configuration.get("level", "")
+    if declares_settings(manifest) and level != "compliant":
+        gaps = configuration.get("gaps") or []
+        listed = "; ".join(f"{g.get('field')}: {g.get('message')}" for g in gaps[:5])
+        more = f" and {len(gaps) - 5} more" if len(gaps) > 5 else ""
+        return [
+            f"{label}: its engine settings are a {level or 'unknown'} declaration; a listed plugin "
+            f"that declares settings must be specification 1.4 compliant ({listed}{more})"
+        ]
+    return []
 
 
 # ---------------------------------------------------------------------------
@@ -622,6 +706,12 @@ def main(argv: list[str] | None = None) -> int:
     verify = commands.add_parser("verify", help="download packages and compare them with their entries")
     verify.add_argument("ids", nargs="*", help="plugin ids to verify; every entry when none")
     verify.add_argument(
+        "--allow-unchecked-configuration",
+        action="store_true",
+        help="when EigenMol's validator is not available, report the configuration check as not "
+        "run instead of failing (CI without the validator; a maintainer checks before merging)",
+    )
+    verify.add_argument(
         "--changed",
         metavar="REF",
         help="verify only the releases added or edited since REF (a pull request's base)",
@@ -646,6 +736,8 @@ def main(argv: list[str] | None = None) -> int:
         help="the week number to rotate from (default: this UTC week); for a re-run or a test",
     )
     arguments = parser.parse_args(argv)
+    global ALLOW_UNCHECKED_CONFIGURATION
+    ALLOW_UNCHECKED_CONFIGURATION = bool(getattr(arguments, "allow_unchecked_configuration", False))
 
     entries, problems = load_entries()
     if problems:
