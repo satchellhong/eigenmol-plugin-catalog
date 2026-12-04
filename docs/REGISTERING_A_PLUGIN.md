@@ -130,11 +130,14 @@ python3 tools/catalog.py build
 from the ZIP without extracting or running anything, then has **EigenMol's own
 validator** (`eigenmol-plugin-check --manifest-only`, which runs no plugin
 program) judge the manifest: it must be usable, and a plugin that declares
-engine settings must be 1.4 compliant. Without the validator `verify` fails
-and says so; `--allow-unchecked-configuration` reports the check as not run
-instead (the public CI does this, because the validator is not available to
-it, and a maintainer runs it before merging). `build` rewrites
-`index.json`; commit it with your entry.
+engine settings must be 1.4 compliant. Without the validator, and without a
+committed conformance record for the release, `verify` reports
+`configuration NOT checked` and exits 3: an unchecked release never reads as
+a pass. The public CI has no validator, so your pull request's check stays
+"not checked" until a maintainer runs the validator and commits the
+release's conformance record (`conformance/<id>/<version>.json`, see
+[MAINTAINING.md](MAINTAINING.md)). `build` rewrites `index.json`; commit it
+with your entry.
 
 ## 5. Open the pull request
 

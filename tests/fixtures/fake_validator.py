@@ -16,6 +16,7 @@ report = {
     "schema_version": 1,
     "plugin_id": manifest.get("id", ""),
     "version": manifest.get("version", ""),
+    "validator": {"name": "eigenmol-plugin-check", "version": "test"},
     "valid": answer != "invalid",
     "problems": [{"field": "actions[0].parameters[0].kind", "message": "`float` is not a parameter kind", "fatal": True}]
     if answer == "invalid" else [],

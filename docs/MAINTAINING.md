@@ -19,12 +19,15 @@
    --manifest-only --json`, found as `EIGENMOL_PLUGIN_CHECK` or on the PATH)
    judges the manifest read from the package — usable, and **1.4 compliant
    when any action declares engine settings**. The public runner has no
-   validator, so the workflow passes `--allow-unchecked-configuration` and
-   prints `configuration NOT checked`.
+   validator, so there the admission is read from the release's
+   **conformance record** (below). A release with neither is reported as
+   `configuration NOT checked` and the step fails with exit 3: an unchecked
+   release is never a green check.
 3. A maintainer reviews the pull request. **Passing the checks does not merge
-   anything.** Before merging a release, the maintainer runs
-   `EIGENMOL_PLUGIN_CHECK=<eigenmol-plugin-check> python3 tools/catalog.py verify <id>`
-   with EigenMol's validator and pastes its result in the pull request.
+   anything.** Before merging a release, the maintainer builds the validator
+   from a stated EigenMol commit, runs `tools/catalog.py record`, and commits
+   the record to the pull request (below); the check then passes on that
+   record.
 4. The maintainer merges. `main` is what EigenMol reads, so the listing is
    live once GitHub's raw file host refreshes (a few minutes).
 
@@ -33,6 +36,46 @@ pass, and a code owner's approval is required. Branch protection does not
 apply to repository administrators (`enforce_admins` is off), so the owner can
 fix the catalog directly in an emergency; the workflow still runs on every
 push to `main`, and weekly.
+
+## Conformance records
+
+A record is a maintainer's run of EigenMol's validator over one release,
+committed beside the entry so the public CI (which has no validator) can admit
+the release and anyone can see what judged it.
+
+```sh
+# 1. Build the validator from a stated EigenMol commit (headless, no GPU, no
+#    plugin is run). Prints the binary, its SHA-256 and the full commit.
+tools/build_validator.sh ~/workspace/eigenmol <commit>
+
+# 2. Run it on the release and write the record. Downloads the package (or
+#    --package FILE), holds it to the entry's SHA-256, reads plugin.json from
+#    the ZIP and runs `eigenmol-plugin-check --manifest-only --json` on it.
+python3 tools/catalog.py record <id> <version> \
+    --validator <path printed above> --eigenmol-commit <commit> \
+    --signed-off-by "<your name>"
+
+# 3. Commit conformance/<id>/<version>.json with the pull request.
+```
+
+`record` writes nothing for a package that is not the listed one or a release
+the validator does not admit. The record
+(`eigenmol-plugin-conformance-record` schema 1) states the plugin id and
+version, the package's SHA-256, the SHA-256 of the `plugin.json` inside it,
+the validator (`eigenmol-plugin-check`, the SHA-256 of the binary that ran, the
+EigenMol commit it was built from, and the version the validator reports, when
+it reports one), the result (valid, the compliance level, admitted), the
+validator's whole JSON report, when, and who signed it off.
+
+`verify` (and so the pull-request check) admits a release by its record only
+when the record is about exactly that package and that `plugin.json`, and the
+admission rule applied again to the stored report admits it; a record that
+names other bytes, another manifest or a refusing report fails. When the
+validator is available as well (`EIGENMOL_PLUGIN_CHECK`), it is run and a
+committed record must also agree with the package. `validate` refuses a record
+for a release the catalog does not list and a record missing what it must
+state. A record is evidence of a check, not a signature: review its diff like
+any other file.
 
 ## What the reviewer looks at
 

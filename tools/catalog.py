@@ -9,6 +9,13 @@
     python3 tools/catalog.py verify --changed REF
                                                download only the releases a
                                                change adds or edits against REF
+    python3 tools/catalog.py record ID VERSION --validator PATH \
+            --eigenmol-commit SHA --signed-off-by NAME [--package FILE]
+                                               run EigenMol's validator on a
+                                               listed release and write its
+                                               conformance record
+                                               (conformance/<id>/<version>.json)
+                                               to commit with the pull request
     python3 tools/catalog.py availability [--all] [--limit N] [--week W]
                                                ask each plugin's newest package
                                                address whether it still answers
@@ -52,6 +59,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 PLUGINS = ROOT / "plugins"
 INDEX = ROOT / "index.json"
+CONFORMANCE = ROOT / "conformance"
+RECORD_FORMAT = "eigenmol-plugin-conformance-record"
+RECORD_SCHEMA = 1
+COMMIT = re.compile(r"^[0-9a-f]{7,40}$")
 
 CATALOG_FORMAT = "eigenmol-plugin-catalog"
 ENTRY_FORMAT = "eigenmol-plugin-catalog-entry"
@@ -341,6 +352,11 @@ def download(url: str) -> bytes:
 
 def manifest_in(archive: bytes) -> dict:
     """The one plugin.json in a package, read without extracting anything."""
+    return json.loads(manifest_bytes_in(archive).decode("utf-8"))
+
+
+def manifest_bytes_in(archive: bytes) -> bytes:
+    """The bytes of the one plugin.json in a package, read without extracting."""
     with zipfile.ZipFile(io.BytesIO(archive)) as package:
         candidates = []
         for info in package.infolist():
@@ -358,11 +374,19 @@ def manifest_in(archive: bytes) -> dict:
             raise ValueError("the package holds several plugins; list one package per plugin")
         if top[0].file_size > 1024 * 1024:
             raise ValueError("plugin.json is larger than 1 MB")
-        return json.loads(package.read(top[0]).decode("utf-8"))
+        return package.read(top[0])
 
 
-def verify_release(entry: dict, release: dict, fetch=download, validator=None) -> list[str]:
-    """Download one release and compare it with the entry. Runs nothing."""
+def verify_release(
+    entry: dict, release: dict, fetch=download, validator=None, record=None
+) -> list[str]:
+    """Download one release and compare it with the entry. Runs nothing from it.
+
+    The configuration admission is judged by EigenMol's validator when one is
+    available, otherwise by the release's committed conformance record; with
+    neither, the release is **not checked**, which is reported as such and is
+    never a pass (see `conformance_problems`). `record` overrides the file
+    under conformance/ (tests)."""
     label = f"{entry['id']} {release['version']}"
     try:
         body = fetch(release["url"])
@@ -375,7 +399,8 @@ def verify_release(entry: dict, release: dict, fetch=download, validator=None) -
     if "size" in release and release["size"] != len(body):
         problems.append(f"{label}: the package is {len(body)} bytes, the entry lists {release['size']}")
     try:
-        manifest = manifest_in(body)
+        manifest_bytes = manifest_bytes_in(body)
+        manifest = json.loads(manifest_bytes.decode("utf-8"))
     except (ValueError, zipfile.BadZipFile, json.JSONDecodeError, UnicodeDecodeError) as error:
         return problems + [f"{label}: {error}"]
     if manifest.get("id") != entry["id"]:
@@ -395,18 +420,18 @@ def verify_release(entry: dict, release: dict, fetch=download, validator=None) -
         problems.append(
             f"{label}: the entry lists plugin_spec {release['plugin_spec']}, the manifest declares {spec}"
         )
-    problems.extend(configuration_problems(label, manifest, validator=validator))
+    problems.extend(
+        conformance_problems(
+            label, entry, release, manifest, hashlib.sha256(manifest_bytes).hexdigest(),
+            validator=validator, record=record,
+        )
+    )
     return problems
 
 
 # ---------------------------------------------------------------------------
 # Configuration admission (EigenMol Plugin Specification 1.4)
 # ---------------------------------------------------------------------------
-
-# Set by `verify --allow-unchecked-configuration`: the configuration check is
-# reported as not run instead of failing when EigenMol's validator is absent.
-ALLOW_UNCHECKED_CONFIGURATION = False
-
 
 def find_validator() -> str | None:
     """EigenMol's own declaration check (`eigenmol-plugin-check`), when present."""
@@ -438,15 +463,25 @@ def configuration_problems(label: str, manifest: dict, validator=None) -> list[s
     Successful execution is not enough: a user has to be able to understand
     every value the plugin asks for.
     """
+    report, problems = run_validator(label, manifest, validator)
+    if report is None:
+        return problems
+    return admission_problems(label, manifest, report)
+
+
+# The sentence that starts every "not checked" problem, so a caller can tell
+# an unchecked release from a refused one.
+NOT_CHECKED = "configuration NOT checked"
+
+
+def run_validator(label: str, manifest: dict, validator) -> tuple[dict | None, list[str]]:
+    """EigenMol's validator's JSON report on a manifest, or why there is none."""
     validator = validator if validator is not None else find_validator()
     if not validator:
-        if ALLOW_UNCHECKED_CONFIGURATION:
-            print(f"notice: {label}: configuration NOT checked (EigenMol's validator is not available)")
-            return []
-        return [
-            f"{label}: the configuration declaration could not be checked: EigenMol's validator "
-            "(eigenmol-plugin-check) was not found; set EIGENMOL_PLUGIN_CHECK, or pass "
-            "--allow-unchecked-configuration and check it before merging"
+        return None, [
+            f"{label}: {NOT_CHECKED}: EigenMol's validator (eigenmol-plugin-check) was not "
+            "found and the release has no conformance record; a maintainer runs "
+            "`tools/catalog.py record` (docs/MAINTAINING.md) and commits the record"
         ]
     with tempfile.TemporaryDirectory(prefix="catalog-manifest-") as folder:
         path = Path(folder) / "plugin.json"
@@ -457,11 +492,20 @@ def configuration_problems(label: str, manifest: dict, validator=None) -> list[s
                 capture_output=True, text=True, timeout=120, check=False,
             )
         except (OSError, subprocess.TimeoutExpired) as error:
-            return [f"{label}: EigenMol's validator could not run ({error})"]
+            return None, [f"{label}: EigenMol's validator could not run ({error})"]
     try:
         report = json.loads(finished.stdout)
     except ValueError:
-        return [f"{label}: EigenMol's validator did not answer in JSON: {finished.stderr.strip()[-300:]}"]
+        return None, [
+            f"{label}: EigenMol's validator did not answer in JSON: {finished.stderr.strip()[-300:]}"
+        ]
+    if not isinstance(report, dict):
+        return None, [f"{label}: EigenMol's validator did not answer with a report"]
+    return report, []
+
+
+def admission_problems(label: str, manifest: dict, report: dict) -> list[str]:
+    """The admission rule over a validator report."""
     if not report.get("valid"):
         fatal = [p for p in report.get("problems", []) if p.get("fatal")]
         listed = "; ".join(f"{p.get('field')}: {p.get('message')}" for p in fatal[:5])
@@ -477,6 +521,210 @@ def configuration_problems(label: str, manifest: dict, validator=None) -> list[s
             f"that declares settings must be specification 1.4 compliant ({listed}{more})"
         ]
     return []
+
+
+# ---------------------------------------------------------------------------
+# Conformance records: a maintainer's validator run, committed with the PR
+# ---------------------------------------------------------------------------
+#
+# The public runner has no EigenMol validator. A release is admitted there only
+# by a conformance record a maintainer produced with EigenMol's own validator
+# (`tools/catalog.py record`, built by tools/build_validator.sh from a stated
+# EigenMol commit) and committed with the pull request. CI checks that the
+# record is about exactly this package (its SHA-256) and this manifest (the
+# SHA-256 of the plugin.json inside it) and that it admits it. Without the
+# validator and without a record the release is NOT checked, and that is a
+# failure, never a pass.
+
+
+def record_path(plugin_id: str, version: str, root: Path = ROOT) -> Path:
+    return root / "conformance" / plugin_id / f"{version}.json"
+
+
+def load_record(plugin_id: str, version: str, root: Path = ROOT) -> dict | None:
+    path = record_path(plugin_id, version, root)
+    if not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        return {"_unreadable": str(error)}
+
+
+def record_shape_problems(record: object) -> list[str]:
+    """What a record must state, whatever it is about."""
+    if not isinstance(record, dict):
+        return ["the record is not a JSON object"]
+    if "_unreadable" in record:
+        return [f"the record is not readable JSON ({record['_unreadable']})"]
+    problems = []
+    if record.get("format") != RECORD_FORMAT or record.get("schema_version") != RECORD_SCHEMA:
+        problems.append(f"the record is not a {RECORD_FORMAT} schema {RECORD_SCHEMA} document")
+    for field in ("plugin_id", "version", "checked_at", "signed_off_by"):
+        if not isinstance(record.get(field), str) or not record[field].strip():
+            problems.append(f"the record has no `{field}`")
+    for field in ("package_sha256", "manifest_sha256"):
+        if not isinstance(record.get(field), str) or not SHA256.match(record[field]):
+            problems.append(f"the record's `{field}` is not a SHA-256")
+    validator = record.get("validator")
+    if not isinstance(validator, dict):
+        problems.append("the record does not say which validator ran (`validator`)")
+    else:
+        if validator.get("name") != "eigenmol-plugin-check":
+            problems.append("the record's validator is not eigenmol-plugin-check")
+        if not isinstance(validator.get("binary_sha256"), str) or not SHA256.match(
+            validator["binary_sha256"]
+        ):
+            problems.append("the record's `validator.binary_sha256` is not a SHA-256")
+        if not isinstance(validator.get("eigenmol_commit"), str) or not COMMIT.match(
+            validator["eigenmol_commit"]
+        ):
+            problems.append("the record's `validator.eigenmol_commit` is not a git commit")
+    if not isinstance(record.get("report"), dict):
+        problems.append("the record carries no validator `report`")
+    return problems
+
+
+def record_problems(
+    label: str, entry: dict, release: dict, manifest: dict, manifest_digest: str, record: dict
+) -> list[str]:
+    """Whether a record admits exactly this package and this manifest."""
+    shape = record_shape_problems(record)
+    if shape:
+        return [f"{label}: conformance record: {p}" for p in shape]
+    problems = []
+    if record["plugin_id"] != entry["id"] or record["version"] != release["version"]:
+        problems.append(
+            f"{label}: the conformance record is about {record['plugin_id']} {record['version']}"
+        )
+    if record["package_sha256"] != release["sha256"]:
+        problems.append(
+            f"{label}: the conformance record was made for the package {record['package_sha256']}, "
+            f"the entry lists {release['sha256']}"
+        )
+    if record["manifest_sha256"] != manifest_digest:
+        problems.append(
+            f"{label}: the conformance record was made for another plugin.json "
+            f"({record['manifest_sha256']}; this package's is {manifest_digest})"
+        )
+    if problems:
+        return problems
+    # The rule is applied again to the stored report, so a record that says
+    # "refused" or hides a gap does not admit.
+    return admission_problems(label, manifest, record["report"])
+
+
+def conformance_problems(
+    label: str,
+    entry: dict,
+    release: dict,
+    manifest: dict,
+    manifest_digest: str,
+    validator=None,
+    record=None,
+) -> list[str]:
+    """Admission by the validator when present, else by the committed record."""
+    if record is None:
+        record = load_record(entry["id"], release["version"])
+    validator = validator if validator is not None else find_validator()
+    if validator:
+        problems = configuration_problems(label, manifest, validator=validator)
+        if record is not None:
+            # A record committed beside the release must agree with what the
+            # validator says now about these bytes.
+            problems.extend(record_problems(label, entry, release, manifest, manifest_digest, record))
+        return problems
+    if record is not None:
+        return record_problems(label, entry, release, manifest, manifest_digest, record)
+    return run_validator(label, manifest, "")[1]
+
+
+def validator_identity(path: str) -> dict:
+    digest = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    return {"name": "eigenmol-plugin-check", "binary_sha256": digest}
+
+
+def write_record(
+    entry: dict,
+    release: dict,
+    body: bytes,
+    validator: str,
+    eigenmol_commit: str,
+    signed_off_by: str,
+    root: Path = ROOT,
+    now: str | None = None,
+) -> tuple[Path | None, list[str]]:
+    """Runs the validator on one release and writes its conformance record.
+
+    Writes nothing when the package is not the listed one, the validator
+    cannot run, or the release is not admitted: a record exists only for a
+    release the validator admitted."""
+    label = f"{entry['id']} {release['version']}"
+    if not COMMIT.match(eigenmol_commit or ""):
+        return None, [f"{label}: --eigenmol-commit is not a git commit ({eigenmol_commit!r})"]
+    if not (signed_off_by or "").strip():
+        return None, [f"{label}: --signed-off-by names nobody"]
+    digest = hashlib.sha256(body).hexdigest()
+    if digest != release["sha256"]:
+        return None, [f"{label}: the package's SHA-256 is {digest}, the entry lists {release['sha256']}"]
+    try:
+        manifest_bytes = manifest_bytes_in(body)
+        manifest = json.loads(manifest_bytes.decode("utf-8"))
+    except (ValueError, zipfile.BadZipFile, json.JSONDecodeError, UnicodeDecodeError) as error:
+        return None, [f"{label}: {error}"]
+    if manifest.get("id") != entry["id"] or manifest.get("version") != release["version"]:
+        return None, [f"{label}: the package is {manifest.get('id')!r} {manifest.get('version')!r}"]
+    report, problems = run_validator(label, manifest, validator)
+    if report is None:
+        return None, problems
+    refused = admission_problems(label, manifest, report)
+    if refused:
+        return None, refused
+    import datetime
+
+    record = {
+        "format": RECORD_FORMAT,
+        "schema_version": RECORD_SCHEMA,
+        "plugin_id": entry["id"],
+        "version": release["version"],
+        "package_sha256": digest,
+        "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
+        "validator": {
+            **validator_identity(validator),
+            "eigenmol_commit": eigenmol_commit,
+            "reported": report.get("validator") or "not reported by this validator",
+        },
+        "result": {
+            "valid": bool(report.get("valid")),
+            "level": (report.get("configuration") or {}).get("level", ""),
+            "admitted": True,
+        },
+        "report": report,
+        "checked_at": now
+        or datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat(),
+        "signed_off_by": signed_off_by.strip(),
+    }
+    path = record_path(entry["id"], release["version"], root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(record, indent=2, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
+    return path, []
+
+
+def orphan_record_problems(entries: list[dict], root: Path = ROOT) -> list[str]:
+    """A record for a release the catalog does not list is a mistake."""
+    listed = {(e["id"], r["version"]) for e in entries for r in e["releases"]}
+    problems = []
+    folder = root / "conformance"
+    for path in sorted(folder.glob("*/*.json")) if folder.exists() else []:
+        key = (path.parent.name, path.stem)
+        relative = path.relative_to(root)
+        if key not in listed:
+            problems.append(f"{relative}: a conformance record for a release the catalog does not list")
+            continue
+        record = load_record(*key, root=root)
+        for problem in record_shape_problems(record):
+            problems.append(f"{relative}: {problem}")
+    return problems
 
 
 # ---------------------------------------------------------------------------
@@ -697,6 +945,22 @@ def check_availability(
 # ---------------------------------------------------------------------------
 
 
+def report_failures(failures: list[str]) -> int:
+    """Prints verification failures. Exit 3 when the only ones are releases
+    whose configuration was not checked, so a CI status reads "not checked"
+    rather than either success or an ordinary refusal; 1 otherwise."""
+    unchecked = [f for f in failures if NOT_CHECKED in f]
+    if unchecked and len(unchecked) == len(failures):
+        print(f"Conformance NOT checked for {len(unchecked)} release(s) (this is not a pass):")
+        for failure in unchecked:
+            print(f"  - {failure}")
+        return 3
+    print("Verification failed:")
+    for failure in failures:
+        print(f"  - {failure}")
+    return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -706,16 +970,22 @@ def main(argv: list[str] | None = None) -> int:
     verify = commands.add_parser("verify", help="download packages and compare them with their entries")
     verify.add_argument("ids", nargs="*", help="plugin ids to verify; every entry when none")
     verify.add_argument(
-        "--allow-unchecked-configuration",
-        action="store_true",
-        help="when EigenMol's validator is not available, report the configuration check as not "
-        "run instead of failing (CI without the validator; a maintainer checks before merging)",
-    )
-    verify.add_argument(
         "--changed",
         metavar="REF",
         help="verify only the releases added or edited since REF (a pull request's base)",
     )
+    record = commands.add_parser(
+        "record",
+        help="run EigenMol's validator on a listed release and write its conformance record",
+    )
+    record.add_argument("id")
+    record.add_argument("version")
+    record.add_argument("--validator", required=True, help="the eigenmol-plugin-check binary")
+    record.add_argument(
+        "--eigenmol-commit", required=True, help="the EigenMol commit the validator was built from"
+    )
+    record.add_argument("--signed-off-by", required=True, help="the maintainer making the record")
+    record.add_argument("--package", help="a local copy of the package (else it is downloaded)")
     availability = commands.add_parser(
         "availability",
         help="ask each plugin's newest package address whether it answers; downloads nothing",
@@ -736,15 +1006,42 @@ def main(argv: list[str] | None = None) -> int:
         help="the week number to rotate from (default: this UTC week); for a re-run or a test",
     )
     arguments = parser.parse_args(argv)
-    global ALLOW_UNCHECKED_CONFIGURATION
-    ALLOW_UNCHECKED_CONFIGURATION = bool(getattr(arguments, "allow_unchecked_configuration", False))
 
     entries, problems = load_entries()
+    if not problems:
+        problems = orphan_record_problems(entries)
     if problems:
         print("The catalog has problems:")
         for problem in problems:
             print(f"  - {problem}")
         return 1
+
+    if arguments.command == "record":
+        entry = next((e for e in entries if e["id"] == arguments.id), None)
+        release = entry and next(
+            (r for r in entry["releases"] if r["version"] == arguments.version), None
+        )
+        if not release:
+            print(f"Not in the catalog: {arguments.id} {arguments.version}")
+            return 1
+        try:
+            body = (
+                Path(arguments.package).read_bytes() if arguments.package else download(release["url"])
+            )
+        except Exception as error:  # noqa: BLE001 - every failure is a sentence
+            print(f"{arguments.id} {arguments.version}: the package could not be read ({error})")
+            return 1
+        path, refused = write_record(
+            entry, release, body, arguments.validator, arguments.eigenmol_commit,
+            arguments.signed_off_by,
+        )
+        if refused:
+            print("No record written:")
+            for problem in refused:
+                print(f"  - {problem}")
+            return 1
+        print(f"Wrote {path.relative_to(ROOT)}. Commit it with the pull request.")
+        return 0
 
     if arguments.command == "validate":
         print(f"{len(entries)} entr{'y' if len(entries) == 1 else 'ies'} valid.")
@@ -800,10 +1097,7 @@ def main(argv: list[str] | None = None) -> int:
                 checked += 1
                 failures.extend(verify_release(entry, release))
         if failures:
-            print("Verification failed:")
-            for failure in failures:
-                print(f"  - {failure}")
-            return 1
+            return report_failures(failures)
         print(
             f"{checked} changed package(s) match their entries "
             f"({len(ids)} entr{'y' if len(ids) == 1 else 'ies'} changed)."
@@ -824,10 +1118,7 @@ def main(argv: list[str] | None = None) -> int:
             checked += 1
             failures.extend(verify_release(entry, release))
     if failures:
-        print("Verification failed:")
-        for failure in failures:
-            print(f"  - {failure}")
-        return 1
+        return report_failures(failures)
     print(f"{checked} package(s) match their entries.")
     return 0
 

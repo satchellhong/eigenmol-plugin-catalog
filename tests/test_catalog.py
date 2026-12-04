@@ -574,17 +574,22 @@ class ConfigurationAdmission(unittest.TestCase):
         self.assertIn("not usable in EigenMol", problems[0])
         self.assertIn("parameters[0].kind", problems[0])
 
-    def test_without_the_validator_the_check_fails_closed_unless_allowed(self):
+    def test_without_the_validator_or_a_record_it_is_not_checked_never_passed(self):
         import os
 
         saved = os.environ.pop("EIGENMOL_PLUGIN_CHECK")
         try:
-            problems = self.verify(self.settings, validator="")
-            self.assertTrue(any("could not be checked" in p for p in problems), problems)
-            catalog.ALLOW_UNCHECKED_CONFIGURATION = True
-            self.assertEqual(self.verify(self.settings, validator=""), [])
+            entry, release, body = self.release_for(self.settings)
+            problems = catalog.verify_release(
+                entry, release, fetch=lambda _: body, validator="", record=None
+            )
+            self.assertEqual(len(problems), 1, problems)
+            self.assertIn(catalog.NOT_CHECKED, problems[0])
+            # The command's status says "not checked": exit 3, never 0.
+            self.assertEqual(catalog.report_failures(problems), 3)
+            # A refusal among them is an ordinary failure.
+            self.assertEqual(catalog.report_failures(problems + ["x: refused"]), 1)
         finally:
-            catalog.ALLOW_UNCHECKED_CONFIGURATION = False
             os.environ["EIGENMOL_PLUGIN_CHECK"] = saved
 
     def test_checksum_identity_and_version_rules_still_apply(self):
@@ -592,3 +597,124 @@ class ConfigurationAdmission(unittest.TestCase):
         release["sha256"] = "0" * 64
         problems = "\n".join(catalog.verify_release(entry, release, fetch=lambda _: body))
         self.assertIn("SHA-256", problems)
+
+
+class ConformanceRecords(unittest.TestCase):
+    """A maintainer's validator run, committed with the pull request, admits a
+    release on a runner that has no validator — only for exactly that package
+    and that manifest, and only when its report admits it."""
+
+    def setUp(self):
+        import tempfile
+
+        self.folder = Path(tempfile.mkdtemp(prefix="catalog-records-"))
+        self.entry = fixture("org.example.fixture.json")
+        self.release = dict(self.entry["releases"][0])
+        self.release.pop("size", None)
+        manifest = {"id": self.entry["id"], "version": self.release["version"],
+                    "spec_version": self.release.get("plugin_spec", "1.4"), "x_test_answer": "compliant",
+                    **ConfigurationAdmission.settings}
+        self.body = manifest_package(manifest)
+        self.release["sha256"] = hashlib.sha256(self.body).hexdigest()
+
+    def tearDown(self):
+        import shutil
+
+        shutil.rmtree(self.folder, ignore_errors=True)
+
+    def make(self, **changes):
+        path, problems = catalog.write_record(
+            self.entry, self.release, self.body, FAKE_VALIDATOR, "3bc4c43", "A Maintainer",
+            root=self.folder, now="2026-12-04T00:00:00+00:00",
+        )
+        self.assertEqual(problems, [])
+        record = json.loads(path.read_text(encoding="utf-8"))
+        record.update(changes)
+        return record
+
+    def verify_without_validator(self, record):
+        import os
+
+        saved = os.environ.pop("EIGENMOL_PLUGIN_CHECK")
+        try:
+            return catalog.verify_release(
+                self.entry, self.release, fetch=lambda _: self.body, validator="", record=record
+            )
+        finally:
+            os.environ["EIGENMOL_PLUGIN_CHECK"] = saved
+
+    def test_a_record_names_the_validator_the_commit_and_both_digests(self):
+        record = self.make()
+        self.assertEqual(record["format"], catalog.RECORD_FORMAT)
+        self.assertEqual(record["package_sha256"], self.release["sha256"])
+        manifest_bytes = catalog.manifest_bytes_in(self.body)
+        self.assertEqual(record["manifest_sha256"], hashlib.sha256(manifest_bytes).hexdigest())
+        self.assertEqual(record["validator"]["name"], "eigenmol-plugin-check")
+        self.assertEqual(record["validator"]["eigenmol_commit"], "3bc4c43")
+        self.assertEqual(
+            record["validator"]["binary_sha256"],
+            hashlib.sha256(Path(FAKE_VALIDATOR).read_bytes()).hexdigest(),
+        )
+        self.assertEqual(record["result"], {"valid": True, "level": "compliant", "admitted": True})
+        self.assertEqual(record["signed_off_by"], "A Maintainer")
+
+    def test_a_matching_record_admits_without_the_validator(self):
+        self.assertEqual(self.verify_without_validator(self.make()), [])
+
+    def test_a_record_for_other_bytes_or_another_manifest_does_not_admit(self):
+        for change, words in (
+            ({"package_sha256": "0" * 64}, "made for the package"),
+            ({"manifest_sha256": "1" * 64}, "another plugin.json"),
+            ({"version": "9.9.9"}, "is about"),
+        ):
+            problems = self.verify_without_validator(self.make(**change))
+            self.assertTrue(any(words in p for p in problems), (change, problems))
+            self.assertFalse(any(catalog.NOT_CHECKED in p for p in problems))
+
+    def test_a_record_whose_report_refuses_does_not_admit(self):
+        record = self.make()
+        record["report"]["configuration"]["level"] = "incomplete"
+        problems = self.verify_without_validator(record)
+        self.assertTrue(any("a incomplete declaration" in p for p in problems), problems)
+
+    def test_a_record_that_does_not_say_which_validator_ran_does_not_admit(self):
+        for field in ("binary_sha256", "eigenmol_commit"):
+            record = self.make()
+            del record["validator"][field]
+            problems = self.verify_without_validator(record)
+            self.assertTrue(any(field in p for p in problems), (field, problems))
+
+    def test_no_record_is_written_for_a_release_the_validator_refuses_or_other_bytes(self):
+        path, problems = catalog.write_record(
+            self.entry, dict(self.release, sha256="0" * 64), self.body, FAKE_VALIDATOR,
+            "3bc4c43", "A Maintainer", root=self.folder,
+        )
+        self.assertIsNone(path)
+        self.assertIn("SHA-256", problems[0])
+        refused = manifest_package({"id": self.entry["id"], "version": self.release["version"],
+                                    "x_test_answer": "incomplete", **ConfigurationAdmission.settings})
+        release = dict(self.release, sha256=hashlib.sha256(refused).hexdigest())
+        path, problems = catalog.write_record(
+            self.entry, release, refused, FAKE_VALIDATOR, "3bc4c43", "A Maintainer",
+            root=self.folder,
+        )
+        self.assertIsNone(path)
+        self.assertTrue(problems)
+        self.assertFalse(list(self.folder.glob("conformance/*/*.json")))
+
+    def test_with_the_validator_present_a_committed_record_must_agree(self):
+        record = self.make(manifest_sha256="1" * 64)
+        problems = catalog.verify_release(
+            self.entry, self.release, fetch=lambda _: self.body, validator=FAKE_VALIDATOR,
+            record=record,
+        )
+        self.assertTrue(any("another plugin.json" in p for p in problems), problems)
+
+    def test_an_orphan_or_malformed_record_is_a_catalog_problem(self):
+        self.make()
+        entries = [dict(self.entry, releases=[self.release])]
+        self.assertEqual(catalog.orphan_record_problems(entries, root=self.folder), [])
+        self.assertTrue(catalog.orphan_record_problems([], root=self.folder))
+        bad = catalog.record_path(self.entry["id"], self.release["version"], self.folder)
+        bad.write_text("{}", encoding="utf-8")
+        self.assertTrue(catalog.orphan_record_problems(entries, root=self.folder))
